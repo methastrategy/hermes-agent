@@ -1033,3 +1033,59 @@ async def test_agy_handler_rejects_unknown_skill(adapter):
     adapter._run_agy_skill.assert_not_awaited()
     send_message.assert_awaited_once()
     assert send_message.await_args.kwargs["ephemeral"] is True
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["loaded", "missing", "defer_timeout"])
+async def test_agy_acknowledgment_and_skill_dispatch(adapter, monkeypatch, tmp_path, scenario):
+    from gateway.platforms.base import MessageType
+    from tools import skills_tool
+
+    monkeypatch.setattr(skills_tool, "SKILLS_DIR", tmp_path)
+    skill = tmp_path / "antigravity_skills" / "architect" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+
+    async def defer(*, ephemeral):
+        if scenario != "missing":
+            skill.write_text(
+                "---\nname: architect\ndescription: Test architecture skill\n---\n\nTest skill content.\n",
+                encoding="utf-8",
+            )
+        if scenario == "defer_timeout":
+            raise TimeoutError("Discord did not acknowledge the defer")
+
+    _seed_agy(adapter)
+    adapter._register_agy_slash(adapter._client.tree)
+    command = adapter._client.tree.commands["agy"].callback
+    interaction = SimpleNamespace(
+        channel=_FakeTextChannel(channel_id=123, name="general"),
+        channel_id=123,
+        guild_id=456,
+        user=SimpleNamespace(id=42, name="Jezza", display_name="Jezza"),
+        response=SimpleNamespace(defer=AsyncMock(side_effect=defer)),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+        delete_original_response=AsyncMock(),
+    )
+    adapter.handle_message = AsyncMock()
+
+    await command(interaction, skill="architect", prompt="design a thing")
+
+    adapter._check_slash_authorization.assert_awaited_once_with(interaction, "/agy")
+    interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+    if scenario == "missing":
+        adapter.handle_message.assert_not_awaited()
+        interaction.edit_original_response.assert_awaited_once()
+        interaction.delete_original_response.assert_not_awaited()
+    else:
+        adapter.handle_message.assert_awaited_once()
+        event = adapter.handle_message.await_args.args[0]
+        assert event.message_type is MessageType.TEXT
+        assert "Test skill content." in event.text
+        assert "design a thing" in event.text
+        interaction.edit_original_response.assert_not_awaited()
+        if scenario == "defer_timeout":
+            interaction.delete_original_response.assert_not_awaited()
+        else:
+            interaction.delete_original_response.assert_awaited_once()

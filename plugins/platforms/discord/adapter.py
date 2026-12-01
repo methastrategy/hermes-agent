@@ -4514,11 +4514,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return convert_table_to_bullets(content)
 
     async def _defer_unless_expired(self, interaction: discord.Interaction, warn_fmt: str, *warn_args) -> bool:
-        """Ephemeral defer(); False (after a warning) when the interaction token already expired
-        so the caller still runs the command but skips followups. Other errors propagate."""
+        """Defer ephemerally, returning False if acknowledgment expired or timed out."""
         try:
-            await interaction.response.defer(ephemeral=True)
+            # Leave margin for Discord's three-second initial response deadline.
+            await asyncio.wait_for(interaction.response.defer(ephemeral=True), timeout=2.5)
             return True
+        except TimeoutError:
+            logger.warning("[Discord] Interaction defer timed out; continuing without interaction followups.")
+            return False
         except Exception as e:
             if not self._is_discord_unknown_interaction(e):
                 raise
@@ -4957,6 +4960,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         command: ``/agy debug`` must run the Antigravity debug skill, not the
         core ``/debug`` command.
         """
+        # The command callback has authorized the request. Acknowledge before loading from disk.
+        deferred_response = await self._defer_unless_expired(
+            interaction,
+            "[Discord] /agy: interaction expired before defer. "
+            "Executing skill anyway, skipping interaction followup.",
+        )
         from agent.skill_commands import build_skill_message_by_identifier
         try:
             message = await asyncio.to_thread(
@@ -4965,17 +4974,25 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             logger.warning("[%s] /agy could not load skill %r: %s", self.name, identifier, exc)
             message = None
         if not message:
-            try:
-                await interaction.response.send_message(
-                    t("platform.discord.command.agy.load_failed", name=identifier), ephemeral=True)
-            except Exception:
-                pass
+            if deferred_response:
+                try:
+                    await interaction.edit_original_response(
+                        content=t("platform.discord.command.agy.load_failed", name=identifier),
+                    )
+                except Exception:
+                    logger.debug("[Discord] Could not show /agy skill load failure", exc_info=True)
             return
-        # Deliver as a plain message (not a slash command) so the gateway runs
-        # it as a normal turn with the skill content prepended.
+        # Deliver as ordinary text so a skill name cannot collide with a Hermes slash command.
         event = self._build_slash_event(interaction, message)
         event.message_type = MessageType.TEXT
-        await self.handle_message(event)
+        try:
+            await self.handle_message(event)
+        finally:
+            if deferred_response:
+                try:
+                    await interaction.delete_original_response()
+                except Exception:
+                    logger.debug("[Discord] /agy interaction cleanup failed", exc_info=True)
 
     def _refresh_agy_catalog_state(self) -> None:
         """Re-scan the Antigravity bundle and repopulate the ``/agy`` catalog in place.
